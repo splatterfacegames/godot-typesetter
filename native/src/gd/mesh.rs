@@ -150,6 +150,34 @@ pub fn build_quads(l: &Layout, core: &TypesetterTextCore) -> BTreeMap<SurfaceKey
         }
         q.push(corners, uv, col, face, c.scale, flags, [i as f32, c.line_number as f32, word_of[i]], i as i32, flip);
     }
+    // Furigana / emphasis marks: mesh-only glyphs owned by a base character.
+    for a in &l.annotations {
+        let c = &a.glyph;
+        if !c.is_visible {
+            continue;
+        }
+        let key = SurfaceKey { kind: 1, sprite: false, font: c.font, atlas: c.atlas_index, material: c.material };
+        let q = out.entry(key).or_default();
+        let (bl, tl, tr, br) = (c.bottom_left, c.top_left, c.top_right, c.bottom_right);
+        let corners = [[bl.x, bl.y], [tl.x, tl.y], [tr.x, tr.y], [br.x, br.y]];
+        let uv_pad = if c.style & crate::core::layout::style::BOLD != 0 {
+            core.font.as_ref().map(|f| {
+                let f = f.bind();
+                pad + f.bold_style / 4.0 * f.atlas_padding as f32
+            }).unwrap_or(pad)
+        } else {
+            pad
+        };
+        let uv = glyph_uv(c, uv_pad);
+        let col = corner_colors(c, global_grad);
+        let face = face_uvs(core, l, c, rect_w, rect_h);
+        let mut flags = 0.0;
+        if c.style & crate::core::layout::style::BOLD != 0 {
+            flags += FLAG_BOLD;
+        }
+        let word = word_of.get(a.base_index as usize).copied().unwrap_or(-1.0);
+        q.push(corners, uv, col, face, c.scale, flags, [a.base_index as f32, c.line_number as f32, word], -1, flip);
+    }
     // Underline / strikethrough after glyphs.
     for d in l.decorations.iter().filter(|d| d.kind != 2) {
         let key = SurfaceKey { kind: 2, sprite: false, font: d.font, atlas: 0, material: 0 };

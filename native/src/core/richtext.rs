@@ -43,14 +43,14 @@ const KNOWN: &[&str] = &[
     "b", "i", "u", "s", "color", "alpha", "size", "font", "font-weight", "material", "sprite", "link", "a", "mark", "sup",
     "sub", "cspace", "mspace", "voffset", "indent", "line-height", "line-indent", "margin", "margin-left", "margin-right",
     "align", "allcaps", "smallcaps", "lowercase", "uppercase", "nobr", "noparse", "page", "pos", "rotate", "space", "width",
-    "gradient", "style", "br", "zwsp", "nbsp", "shy", "zwj", "action",
+    "gradient", "style", "br", "zwsp", "nbsp", "shy", "zwj", "action", "ruby", "bouten",
 ];
 
 /// Tags that have a closing form.
 const CLOSABLE: &[&str] = &[
     "pos", "width", "rotate", "gradient", "font-weight", "a", "mark", "cspace", "mspace", "voffset", "indent", "line-height",
     "line-indent", "align", "allcaps", "uppercase", "lowercase", "smallcaps", "nobr", "sup", "sub", "material", "link",
-    "style", "font", "size", "color", "u", "s", "i", "b", "noparse", "margin", "action",
+    "style", "font", "size", "color", "u", "s", "i", "b", "noparse", "margin", "action", "ruby", "bouten",
 ];
 
 fn parse_tag(body: &str, start: usize, end: usize) -> Option<Tag> {
@@ -351,6 +351,28 @@ mod tests {
         let Token::Tag(tag) = &t[0] else { panic!() };
         assert_eq!(tag.name, "sprite");
         assert_eq!(tag.attrs, vec![("name".to_string(), "smile".to_string()), ("tint".to_string(), "1".to_string())]);
+    }
+
+    #[test]
+    fn ruby_and_bouten_tags() {
+        assert_eq!(tags("<ruby=かんじ>漢字</ruby>"), vec!["ruby=かんじ", "/ruby"]);
+        assert_eq!(tags("<ruby=\"かんじ\" scale=0.4 offset=0.2 color=#ff00ff>漢字</ruby>"), vec!["ruby=かんじ", "/ruby"]);
+        assert_eq!(text("<ruby=かんじ>漢字</ruby>"), "漢字");
+        assert_eq!(text("<noparse><ruby=かんじ>漢字</ruby></noparse>"), "<ruby=かんじ>漢字</ruby>");
+        let t = tokenize("<ruby=トラップ scale=0.5 offset=0.1 color=#ff000080>罠</ruby>", true);
+        let Token::Tag(tag) = &t[0] else { panic!() };
+        assert_eq!(tag.name, "ruby");
+        assert_eq!(tag.value.as_deref(), Some("トラップ"));
+        assert_eq!(tag.attrs, vec![
+            ("scale".to_string(), "0.5".to_string()),
+            ("offset".to_string(), "0.1".to_string()),
+            ("color".to_string(), "#ff000080".to_string()),
+        ]);
+        assert_eq!(tags("<bouten>振り仮名</bouten>"), vec!["bouten", "/bouten"]);
+        let t = tokenize("<bouten char=\"﹅\" scale=0.3>text</bouten>", true);
+        let Token::Tag(tag) = &t[0] else { panic!() };
+        assert_eq!(tag.name, "bouten");
+        assert_eq!(tag.attrs, vec![("char".to_string(), "﹅".to_string()), ("scale".to_string(), "0.3".to_string())]);
     }
 
     #[test]

@@ -331,6 +331,20 @@ pub struct CharInfo {
     pub xadv_from_line_left: bool,
 }
 
+/// A furigana reading or emphasis mark emitted with the SDF mesh, but not part
+/// of `character_info` (and therefore not counted as a base character).
+#[derive(Clone, Debug, Default)]
+pub struct Annotation {
+    /// Base character that owns this quad (for `<ruby>`, the span's first character).
+    pub base_index: i32,
+    /// Exclusive end of the base span (`base_index + 1` for `<bouten>`).
+    pub base_end: i32,
+    /// True for a furigana reading, false for an emphasis mark.
+    pub ruby: bool,
+    /// Glyph quad in the same coordinate space as `CharInfo`.
+    pub glyph: CharInfo,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LineInfo {
     pub character_count: i32,
@@ -403,6 +417,8 @@ pub struct Decoration {
 #[derive(Clone, Debug, Default)]
 pub struct Layout {
     pub characters: Vec<CharInfo>,
+    /// Furigana / emphasis-mark quads; not included in `characters`.
+    pub annotations: Vec<Annotation>,
     pub lines: Vec<LineInfo>,
     pub words: Vec<WordInfo>,
     pub links: Vec<LinkInfo>,
@@ -531,10 +547,36 @@ fn resolve_len(v: &str, font_size: f32, pct_base: f32, unit_scale: f32) -> Optio
     })
 }
 
+#[derive(Clone, Debug)]
+struct RubySpan {
+    start: usize,
+    end: usize,
+    reading: String,
+    scale: f32,
+    offset: f32,
+    color: [f32; 4],
+    font: u32,
+    size: f32,
+    style: u32,
+    material: u32,
+}
+
+#[derive(Clone, Debug)]
+struct BoutenSpan {
+    start: usize,
+    end: usize,
+    mark: char,
+    scale: f32,
+    offset: f32,
+    color: Option<[f32; 4]>,
+}
+
 struct Parsed {
     styles: Vec<StyleState>,
     elems: Vec<Elem>,
     links: Vec<LinkInfo>,
+    rubies: Vec<RubySpan>,
+    boutens: Vec<BoutenSpan>,
 }
 
 /// Rich-text interpreter state: walks tokens, keeps the style stacks and
@@ -556,6 +598,10 @@ struct ParseState<'a> {
     open_link: Option<usize>,
     empty_link_start: Option<usize>,
     style_stack: Vec<String>,
+    ruby_stack: Vec<RubySpan>,
+    bouten_stack: Vec<BoutenSpan>,
+    rubies: Vec<RubySpan>,
+    boutens: Vec<BoutenSpan>,
 }
 
 /// TMP's case-insensitive name hash (djb2 with xor over upper-cased chars).
@@ -614,6 +660,72 @@ impl<'a> ParseState<'a> {
                 if !self.tag(&t, ovr, fonts, depth) {
                     self.literal(t.span, ovr);
                 }
+            }
+        }
+    }
+
+    fn open_ruby(&mut self, t: &Tag, has_v: bool, reading: &str) {
+        let attr = |k: &str| t.attrs.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str());
+        let scale = attr("scale").and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(0.5).clamp(0.2, 1.0);
+        let offset = attr("offset").and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(0.10);
+        let mut inherited = self.st.color;
+        if let Some(a) = self.st.alpha {
+            inherited[3] = a;
+        }
+        let color = attr("color").and_then(richtext::parse_color).unwrap_or(inherited);
+        self.ruby_stack.push(RubySpan {
+            start: self.elems.len(),
+            end: self.elems.len(),
+            reading: if has_v { reading.to_string() } else { String::new() },
+            scale,
+            offset,
+            color,
+            font: self.st.font,
+            size: self.st.size,
+            style: self.st.style,
+            material: self.st.material,
+        });
+    }
+
+    fn close_ruby(&mut self) {
+        if let Some(mut r) = self.ruby_stack.pop() {
+            r.end = self.elems.len();
+            if !r.reading.is_empty() && r.end > r.start {
+                self.rubies.push(r);
+            }
+        }
+    }
+
+    fn open_bouten(&mut self, t: &Tag) {
+        let attr = |k: &str| t.attrs.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str());
+        let scale = attr("scale").and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(0.45).clamp(0.2, 1.0);
+        let offset = attr("offset").and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(0.08);
+        let color = attr("color").and_then(richtext::parse_color);
+        let mark = attr("char").and_then(|v| v.chars().next()).unwrap_or('\u{30FB}');
+        self.bouten_stack.push(BoutenSpan { start: self.elems.len(), end: self.elems.len(), mark, scale, offset, color });
+    }
+
+    fn close_bouten(&mut self) {
+        if let Some(mut b) = self.bouten_stack.pop() {
+            b.end = self.elems.len();
+            if b.end > b.start {
+                self.boutens.push(b);
+            }
+        }
+    }
+
+    fn finish_annotations(&mut self) {
+        let end = self.elems.len();
+        for mut r in self.ruby_stack.drain(..) {
+            r.end = end;
+            if !r.reading.is_empty() && r.end > r.start {
+                self.rubies.push(r);
+            }
+        }
+        for mut b in self.bouten_stack.drain(..) {
+            b.end = end;
+            if b.end > b.start {
+                self.boutens.push(b);
             }
         }
     }
@@ -728,6 +840,8 @@ impl<'a> ParseState<'a> {
                         }
                     }
                 }
+                "ruby" => self.close_ruby(),
+                "bouten" => self.close_bouten(),
                 _ => {}
             }
             return true;
@@ -943,6 +1057,8 @@ impl<'a> ParseState<'a> {
                 self.style_stack.push(v.clone());
                 self.expand(&open, (ti, tl), fonts, depth);
             }
+            "ruby" => self.open_ruby(t, has_v, &v),
+            "bouten" => self.open_bouten(t),
             "sprite" => {
                 let asset = t.attrs.iter().find(|(k, _)| k == "asset").map(|x| x.1.clone());
                 let idx = t.attrs.iter().find(|(k, _)| k == "index").and_then(|x| x.1.parse().ok()).or_else(|| v.parse().ok());
@@ -1015,17 +1131,22 @@ fn parse<F: FontProvider>(text: &str, s: &Settings, fonts: &mut F, size: f32) ->
         open_link: None,
         empty_link_start: None,
         style_stack: Vec::new(),
+        ruby_stack: Vec::new(),
+        bouten_stack: Vec::new(),
+        rubies: Vec::new(),
+        boutens: Vec::new(),
         styles: Vec::with_capacity(16),
     };
     p.base.size = size;
     for tok in richtext::tokenize_with(text, s.rich_text, s.parse_ctrl_characters) {
         p.feed(tok, None, fonts, 0);
     }
+    p.finish_annotations();
     if let Some(li) = p.open_link {
         let first = p.links[li].link_text_first_character_index as usize;
         p.links[li].link_text_length = (p.elems.len() - first) as i32;
     }
-    Parsed { elems: p.elems, links: p.links, styles: p.styles }
+    Parsed { elems: p.elems, links: p.links, styles: p.styles, rubies: p.rubies, boutens: p.boutens }
 }
 
 // ------------------------------------------------------------------ layout
@@ -1113,6 +1234,8 @@ struct Shaped {
     shy_width: f32,
     /// Horizontal squeeze (auto-size character width adjustment).
     xk: f32,
+    /// Atomic ruby base span: (start, end, occupied width) in shaped indices.
+    atomic: Option<(usize, usize, f32)>,
 }
 
 fn shape<F: FontProvider>(p: &Parsed, s: &Settings, fonts: &mut F, text_size: f32) -> Vec<Shaped> {
@@ -1308,6 +1431,7 @@ fn shape<F: FontProvider>(p: &Parsed, s: &Settings, fonts: &mut F, text_size: f3
             origin_offset,
             shy_width,
             xk: 1.0,
+            atomic: None,
         });
         let _ = &mut scale;
     }
@@ -1324,6 +1448,341 @@ fn shape<F: FontProvider>(p: &Parsed, s: &Settings, fonts: &mut F, text_size: f3
         }
     }
     out
+}
+
+#[derive(Clone, Debug)]
+struct AnnotationGlyph {
+    cp: u32,
+    font: u32,
+    glyph: u32,
+    scale: f32,
+    metrics: [f32; 5],
+    uv_rect: [f32; 4],
+    atlas_index: i32,
+    atlas_size: [f32; 2],
+    elem_ascender: f32,
+    elem_descender: f32,
+}
+
+#[derive(Clone, Debug)]
+struct RubyPlan {
+    /// Shaped-element range after `first_visible_character` was removed.
+    start: usize,
+    end: usize,
+    /// Element index in the original text (and in `Layout::characters`).
+    base_index: i32,
+    glyphs: Vec<AnnotationGlyph>,
+    width: f32,
+    gap: f32,
+    color: [f32; 4],
+    style: u32,
+    material: u32,
+}
+
+#[derive(Clone, Debug)]
+struct BoutenPlan {
+    /// Shaped-element index after `first_visible_character` was removed.
+    index: usize,
+    /// Element index in the original text (and in `Layout::characters`).
+    base_index: i32,
+    glyph: AnnotationGlyph,
+    gap: f32,
+    color: [f32; 4],
+    style: u32,
+    material: u32,
+}
+
+fn annotation_glyph<F: FontProvider>(fonts: &mut F, font: u32, cp: u32, size: f32, unit: f32) -> Option<AnnotationGlyph> {
+    let (font, g) = fonts
+        .glyph(font, cp)
+        .or_else(|| fonts.glyph(font, 0x25A1))
+        .or_else(|| fonts.glyph(font, '?' as u32))?;
+    let face = fonts.face(font);
+    let scale = size / face.point_size.max(1.0) * unit;
+    Some(AnnotationGlyph {
+        cp,
+        font,
+        glyph: g.index,
+        scale,
+        metrics: [g.width, g.height, g.bearing_x, g.bearing_y, g.advance],
+        uv_rect: g.rect,
+        atlas_index: g.atlas_index,
+        atlas_size: g.atlas_size,
+        elem_ascender: face.ascent * scale,
+        elem_descender: face.descent * scale,
+    })
+}
+
+/// Shapes annotation glyphs, applies wide-ruby advance expansion and marks
+/// ruby base spans atomic. Runs after `first_visible_character` was drained,
+/// so all ranges here are shaped-element indices.
+fn prepare_annotations<F: FontProvider>(
+    parsed: &Parsed,
+    sh: &mut [Shaped],
+    skipped: usize,
+    fonts: &mut F,
+    unit: f32,
+) -> (Vec<RubyPlan>, Vec<BoutenPlan>) {
+    let mut rubies = Vec::new();
+    let mut boutens = Vec::new();
+    let len = sh.len();
+    for r in &parsed.rubies {
+        // A span that began before firstVisibleCharacter is not revealed.
+        if r.start < skipped || r.start >= r.end || r.end <= skipped {
+            continue;
+        }
+        let start = r.start - skipped;
+        let end = (r.end - skipped).min(len);
+        if start >= end || start >= len {
+            continue;
+        }
+        let base_width: f32 = sh[start..end].iter().map(|e| e.advance).sum();
+        let mut glyphs = Vec::new();
+        let mut width = 0.0;
+        for cp in r.reading.chars() {
+            if let Some(g) = annotation_glyph(fonts, r.font, cp as u32, r.size * r.scale, unit) {
+                width += g.metrics[4] * g.scale;
+                glyphs.push(g);
+            }
+        }
+        let mut occupied = base_width;
+        if !glyphs.is_empty() && width > base_width {
+            let pad = (width - base_width) * 0.5;
+            if end - start == 1 {
+                sh[start].advance += 2.0 * pad;
+                sh[start].origin_offset += pad;
+            } else {
+                sh[start].advance += pad;
+                sh[start].origin_offset += pad;
+                sh[end - 1].advance += pad;
+            }
+            occupied = width;
+        }
+        let atomic_width = (occupied - sh[end - 1].char_spacing).max(0.0);
+        for i in start..end {
+            sh[i].atomic = Some((start, end, atomic_width));
+            if i + 1 < end {
+                sh[i].info.no_break = true;
+            }
+        }
+        if glyphs.is_empty() {
+            continue;
+        }
+        rubies.push(RubyPlan {
+            start,
+            end,
+            base_index: r.start as i32,
+            glyphs,
+            width,
+            gap: r.offset * r.size * unit,
+            color: r.color,
+            style: r.style,
+            material: r.material,
+        });
+    }
+    for b in &parsed.boutens {
+        if b.end <= skipped || b.start >= b.end {
+            continue;
+        }
+        let start = b.start.saturating_sub(skipped);
+        let end = (b.end - skipped).min(len);
+        if start >= end || start >= len {
+            continue;
+        }
+        for i in start..end {
+            let orig = i + skipped;
+            let in_ruby = parsed
+                .rubies
+                .iter()
+                .any(|r| !r.reading.is_empty() && r.start < r.end && orig >= r.start && orig < r.end);
+            if in_ruby {
+                continue;
+            }
+            let e = &sh[i];
+            if e.info.element_type != ElementType::Character || !e.info.is_visible || e.info.is_space || e.info.is_newline {
+                continue;
+            }
+            let base_size = e.info.point_size;
+            let Some(glyph) = annotation_glyph(fonts, e.info.font, b.mark as u32, base_size * b.scale, unit) else {
+                continue;
+            };
+            boutens.push(BoutenPlan {
+                index: i,
+                base_index: orig as i32,
+                glyph,
+                gap: b.offset * base_size * unit,
+                color: b.color.unwrap_or(e.info.color),
+                style: e.info.style,
+                material: e.info.material,
+            });
+        }
+    }
+    (rubies, boutens)
+}
+
+fn annotation_char<F: FontProvider>(
+    g: &AnnotationGlyph,
+    color: [f32; 4],
+    style: u32,
+    material: u32,
+    base_index: i32,
+    line: i32,
+    page: i32,
+    origin: f32,
+    baseline: f32,
+    pad: f32,
+    fonts: &mut F,
+) -> CharInfo {
+    let [gw, gh, bx, by, _] = g.metrics;
+    let sc = g.scale;
+    let p = pad;
+    let px = if style & style::BOLD != 0 {
+        let f = fonts.face(g.font);
+        p + f.bold_style / 4.0 * f.atlas_padding
+    } else {
+        p
+    };
+    let x0 = origin + (bx - px) * sc;
+    let x1 = origin + (bx + gw + px) * sc;
+    let y0 = baseline + (by - gh - p) * sc;
+    let y1 = baseline + (by + p) * sc;
+    let (sb, st) = if style & style::ITALIC != 0 {
+        let f = fonts.face(g.font);
+        let k = f.italic_style * 0.01;
+        let mid = baseline + f.cap_line * sc * 0.5;
+        let (sy0, sy1) = (baseline + (by - gh - px) * sc, baseline + (by + px) * sc);
+        (k * (sy0 - mid), k * (sy1 - mid))
+    } else {
+        (0.0, 0.0)
+    };
+    CharInfo {
+        character: g.cp,
+        index: base_index,
+        font: g.font,
+        glyph: g.glyph,
+        material,
+        line_number: line,
+        page_number: page,
+        origin,
+        x_advance: origin + g.metrics[4] * sc,
+        ascender: baseline + g.elem_ascender,
+        base_line: baseline,
+        descender: baseline + g.elem_descender,
+        scale: sc,
+        color,
+        style,
+        is_visible: true,
+        uv_rect: g.uv_rect,
+        atlas_index: g.atlas_index,
+        atlas_size: g.atlas_size,
+        glyph_metrics: g.metrics,
+        elem_ascender: g.elem_ascender,
+        elem_descender: g.elem_descender,
+        bottom_left: V2::new(x0 + sb, y0),
+        top_left: V2::new(x0 + st, y1),
+        top_right: V2::new(x1 + st, y1),
+        bottom_right: V2::new(x1 + sb, y0),
+        aspect_ratio: if gh > 0.0 { (gw + 2.0 * p) / (gh + 2.0 * p) } else { 0.0 },
+        ..Default::default()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_annotations<F: FontProvider>(
+    rubies: &[RubyPlan],
+    boutens: &[BoutenPlan],
+    sh: &[Shaped],
+    lines: &[LineSpan],
+    chars: &[CharInfo],
+    skipped: usize,
+    pen_of: &[f32],
+    adv_of: &[f32],
+    glyph_cx: &[f32],
+    s: &Settings,
+    fonts: &mut F,
+    pad: f32,
+    out: &mut Layout,
+) {
+    if rubies.is_empty() && boutens.is_empty() {
+        return;
+    }
+    let mut line_of = vec![usize::MAX; sh.len()];
+    for (li, ln) in lines.iter().enumerate() {
+        for i in ln.start..ln.end {
+            if let Some(slot) = line_of.get_mut(i) {
+                *slot = li;
+            }
+        }
+    }
+    let first_vis = s.first_visible_character.max(0);
+    let max_vis_lines = s.max_visible_lines.max(0) as usize;
+    let page_display = (s.page_to_display - 1).max(0);
+    for rp in rubies {
+        let Some(&li) = line_of.get(rp.start) else { continue };
+        if li == usize::MAX {
+            continue;
+        }
+        let ln = &lines[li];
+        let end = rp.end.min(ln.end).min(sh.len());
+        if rp.start >= end {
+            continue;
+        }
+        let Some(base_start) = chars.get(rp.base_index as usize) else { continue };
+        let mut base_asc = f32::NEG_INFINITY;
+        let mut complete = true;
+        for i in rp.start..end {
+            match chars.get(i + skipped) {
+                // `ascender` of white space is the line's running extreme;
+                // use the glyph metrics so a space inside the span cannot
+                // raise the reading.
+                Some(c) => base_asc = base_asc.max(c.base_line + c.elem_ascender),
+                None => {
+                    complete = false;
+                    break;
+                }
+            }
+        }
+        if !complete || !base_asc.is_finite() {
+            continue;
+        }
+        let base_x0 = pen_of[rp.start];
+        let base_x1 = pen_of[end - 1] + adv_of[end - 1];
+        let center = (base_x0 + base_x1) * 0.5;
+        let line = base_start.line_number;
+        let page = base_start.page_number;
+        let visible_by_count = rp.base_index >= first_vis && rp.base_index < s.max_visible_characters;
+        let visible_by_line = (line as usize) < max_vis_lines;
+        let visible_by_page = s.overflow != Overflow::Page || page == page_display;
+        let visible = visible_by_count && visible_by_line && visible_by_page && (base_start.is_visible || base_start.is_space);
+        let min_desc = rp.glyphs.iter().map(|g| g.elem_descender).fold(f32::INFINITY, f32::min);
+        let baseline = base_asc + rp.gap - min_desc;
+        let mut cursor = center - rp.width * 0.5;
+        for g in &rp.glyphs {
+            let mut ch = annotation_char(g, rp.color, rp.style, rp.material, rp.base_index, line, page, cursor, baseline, pad, fonts);
+            ch.is_visible = visible;
+            out.annotations.push(Annotation {
+                base_index: rp.base_index,
+                base_end: rp.base_index + (rp.end - rp.start) as i32,
+                ruby: true,
+                glyph: ch,
+            });
+            cursor += g.metrics[4] * g.scale;
+        }
+    }
+    for bp in boutens {
+        let Some(&li) = line_of.get(bp.index) else { continue };
+        if li == usize::MAX {
+            continue;
+        }
+        let Some(base) = chars.get(bp.base_index as usize) else { continue };
+        let center = glyph_cx[bp.index];
+        let baseline = base.ascender + bp.gap - bp.glyph.elem_descender;
+        let g = &bp.glyph;
+        let origin = center - (g.metrics[2] + g.metrics[0] * 0.5) * g.scale;
+        let mut ch = annotation_char(g, bp.color, bp.style, bp.material, bp.base_index, base.line_number, base.page_number, origin, baseline, pad, fonts);
+        ch.is_visible = base.is_visible;
+        out.annotations.push(Annotation { base_index: bp.base_index, base_end: bp.base_index + 1, ruby: false, glyph: ch });
+    }
 }
 
 /// Default kinsoku sets (JIS X 4051 classes): characters that may not end a
@@ -1383,10 +1842,19 @@ fn break_lines(sh: &mut [Shaped], s: &Settings, avail: f32) -> (Vec<LineSpan>, V
             let tolerance = if matches!(e.halign.unwrap_or(s.halign), HAlign::Justified | HAlign::Flush) { 1.05 } else { 1.0 };
             let fits = x + (e.advance - e.char_spacing) <= width_here * tolerance + 1e-3 || !e.info.is_visible;
             if wrap && !fits && i > start && !e.info.is_newline {
-                // Break at the last opportunity, or mid-word if there is none.
-                let at = match last_break {
-                    Some(b) if b + 1 > start => b + 1,
-                    _ => i,
+                // An atomic ruby span that fits on a line of its own moves
+                // whole to the next line instead of splitting mid-word.
+                let atomic = match e.atomic {
+                    Some((a, _, w)) if a > start && a < i && w <= width_here + 1e-3 => Some(a),
+                    _ => None,
+                };
+                // Otherwise break at the last opportunity, or mid-word if there is none.
+                let at = match atomic {
+                    Some(a) => a,
+                    None => match last_break {
+                        Some(b) if b + 1 > start => b + 1,
+                        _ => i,
+                    },
                 };
                 end = at;
                 break;
@@ -1552,6 +2020,7 @@ fn layout_adj<F: FontProvider>(text: &str, s: &Settings, fonts: &mut F, size: f3
     // out the rest from the top and reports these as empty elements.
     let skipped = (s.first_visible_character.max(0) as usize).min(sh.len());
     let skipped_elems: Vec<Shaped> = sh.drain(..skipped).collect();
+    let (ruby_plans, bouten_plans) = prepare_annotations(&parsed, &mut sh, skipped, fonts, unit);
     let [rx, ry, rw, rh] = s.rect;
     let (ml, mt, mr, mb) = (s.margin[0], s.margin[1], s.margin[2], s.margin[3]);
     let avail_w = (rw - ml - mr).max(0.0);
@@ -1586,6 +2055,52 @@ fn layout_adj<F: FontProvider>(text: &str, s: &Settings, fonts: &mut F, size: f3
             } else {
                 sh[i].info.baseline_metrics = true;
             }
+        }
+    }
+
+    // Annotation headroom, relative to the line baseline. Ruby/bouten tops
+    // become part of the line's effective ascender so following lines keep
+    // clear of them.
+    let mut ann_asc = vec![f32::NEG_INFINITY; lines.len()];
+    if !ruby_plans.is_empty() || !bouten_plans.is_empty() {
+        let mut line_of = vec![usize::MAX; sh.len()];
+        for (li, ln) in lines.iter().enumerate() {
+            for i in ln.start..ln.end {
+                line_of[i] = li;
+            }
+        }
+        for rp in &ruby_plans {
+            let Some(&li) = line_of.get(rp.start) else { continue };
+            if li == usize::MAX {
+                continue;
+            }
+            let ln = &lines[li];
+            let end = rp.end.min(ln.end);
+            if rp.start >= end {
+                continue;
+            }
+            let mut base_asc = f32::NEG_INFINITY;
+            for e in &sh[rp.start..end] {
+                base_asc = base_asc.max(e.info.elem_ascender + e.info.voffset);
+            }
+            let mut glyph_asc = f32::NEG_INFINITY;
+            let mut glyph_desc = f32::INFINITY;
+            for g in &rp.glyphs {
+                glyph_asc = glyph_asc.max(g.elem_ascender);
+                glyph_desc = glyph_desc.min(g.elem_descender);
+            }
+            if base_asc.is_finite() && glyph_asc.is_finite() && glyph_desc.is_finite() {
+                ann_asc[li] = ann_asc[li].max(base_asc + rp.gap - glyph_desc + glyph_asc);
+            }
+        }
+        for bp in &bouten_plans {
+            let Some(&li) = line_of.get(bp.index) else { continue };
+            if li == usize::MAX {
+                continue;
+            }
+            let e = &sh[bp.index];
+            let base_asc = e.info.elem_ascender + e.info.voffset;
+            ann_asc[li] = ann_asc[li].max(base_asc + bp.gap - bp.glyph.elem_descender + bp.glyph.elem_ascender);
         }
     }
 
@@ -1627,7 +2142,8 @@ fn layout_adj<F: FontProvider>(text: &str, s: &Settings, fonts: &mut F, size: f3
     let mut vl: Vec<VLine> = Vec::with_capacity(lines.len());
     let em = size * unit / 100.0;
     for (i, ln) in lines.iter().enumerate() {
-        let (asc, desc, gap, lh) = line_metrics(&sh, ln);
+        let (mut asc, desc, gap, lh) = line_metrics(&sh, ln);
+        asc = asc.max(ann_asc[i]);
         let baseline = if i == 0 {
             top - asc
         } else {
@@ -1948,6 +2464,9 @@ fn layout_adj<F: FontProvider>(text: &str, s: &Settings, fonts: &mut F, size: f3
     let mut max_line_width = 0.0f32;
     let mut shift_first = vec![0.0f32; lines.len()];
     let mut shift_last = vec![0.0f32; lines.len()];
+    let mut pen_of = vec![0.0f32; sh.len()];
+    let mut adv_of = vec![0.0f32; sh.len()];
+    let mut glyph_cx = vec![0.0f32; sh.len()];
     for (li, ln) in lines.iter().enumerate() {
         let v = &vl[li];
         // Line-level properties (alignment, margins, width) follow the style in
@@ -2187,6 +2706,9 @@ fn layout_adj<F: FontProvider>(text: &str, s: &Settings, fonts: &mut F, size: f3
             if c.is_space && !c.is_visible {
                 // spaces still extend max advance if followed by visible content
             }
+            pen_of[i] = pen;
+            adv_of[i] = adv;
+            glyph_cx[i] = (c.bottom_left.x + c.top_right.x) * 0.5;
             chars.push(c);
         }
         let _ = vis_seen;
@@ -2354,6 +2876,7 @@ fn layout_adj<F: FontProvider>(text: &str, s: &Settings, fonts: &mut F, size: f3
             c.is_visible = false;
         }
     }
+    build_annotations(&ruby_plans, &bouten_plans, &sh, &lines, &chars, skipped, &pen_of, &adv_of, &glyph_cx, s, fonts, pad, &mut out);
     // Space count and decorations.
     out.space_count = chars.iter().skip(skipped).filter(|c| is_whitespace(c.character)).count() as i32;
     if ellipsis_vertical {
@@ -2578,5 +3101,119 @@ pub mod tests {
         let l = layout("aaaaa", &s, &mut MonoFont);
         assert!(!l.is_text_overflowing);
         assert!(l.font_size > 9.0 && l.font_size <= 12.0, "{}", l.font_size);
+    }
+
+    fn x_span(a: &Annotation) -> (f32, f32) {
+        (a.glyph.bottom_left.x.min(a.glyph.top_right.x), a.glyph.bottom_left.x.max(a.glyph.top_right.x))
+    }
+
+    #[test]
+    fn ruby_normal_is_centered_above_base() {
+        let l = layout("<ruby=ab>漢字</ruby>", &settings(200.0, 50.0), &mut MonoFont);
+        assert_eq!(l.characters.len(), 2);
+        assert_eq!(l.annotations.len(), 2);
+        assert!(l.annotations.iter().all(|a| a.ruby));
+        let base_center = (l.characters[0].origin + l.characters[1].x_advance) * 0.5;
+        let first = &l.annotations[0];
+        let last = &l.annotations[1];
+        let ann_center = (x_span(first).0 + x_span(last).1) * 0.5;
+        assert!((ann_center - base_center).abs() < 1e-4, "{ann_center} vs {base_center}");
+        assert!(first.glyph.bottom_left.y > l.characters[0].top_left.y);
+        assert_eq!(first.base_index, 0);
+        assert_eq!(first.base_end, 2);
+    }
+
+    #[test]
+    fn wide_ruby_expands_symmetrically_without_collisions() {
+        let l = layout("<ruby=abcd>A</ruby><ruby=abcd>B</ruby>", &settings(200.0, 50.0), &mut MonoFont);
+        assert_eq!(l.characters.len(), 2);
+        assert_eq!(l.annotations.len(), 8);
+        let (a0, a1) = l.annotations.split_at(4);
+        let first_right = a0.iter().map(|a| x_span(a).1).fold(f32::NEG_INFINITY, f32::max);
+        let second_left = a1.iter().map(|a| x_span(a).0).fold(f32::INFINITY, f32::min);
+        assert!(first_right < second_left, "{first_right} !< {second_left}");
+        for (base, anns) in l.characters.iter().zip([a0, a1]) {
+            let base_cx = base.origin + (base.glyph_metrics[2] + base.glyph_metrics[0] * 0.5) * base.scale;
+            let lo = anns.iter().map(|a| x_span(a).0).fold(f32::INFINITY, f32::min);
+            let hi = anns.iter().map(|a| x_span(a).1).fold(f32::NEG_INFINITY, f32::max);
+            assert!(((lo + hi) * 0.5 - base_cx).abs() < 1e-4, "{} vs {base_cx}", (lo + hi) * 0.5);
+        }
+    }
+
+    #[test]
+    fn ruby_span_wraps_atomically() {
+        let l = layout("aaaa<ruby=x>漢字</ruby>", &settings(30.0, 100.0), &mut MonoFont);
+        let lines: Vec<(i32, i32)> = l.lines.iter().map(|x| (x.first_character_index, x.last_character_index)).collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], (0, 3));
+        assert_eq!(lines[1], (4, 5));
+        assert!(l.annotations.iter().all(|a| a.glyph.line_number == 1));
+        // The wide reading's extra width participates in wrapping: the
+        // expanded one-character span no longer fits after "aaaa".
+        let l = layout("aaaa<ruby=abcd>A</ruby>", &settings(30.0, 100.0), &mut MonoFont);
+        let lines: Vec<(i32, i32)> = l.lines.iter().map(|x| (x.first_character_index, x.last_character_index)).collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], (0, 3));
+        assert_eq!(lines[1], (4, 4));
+    }
+
+    #[test]
+    fn ruby_headroom_clears_previous_line_descenders() {
+        let l = layout("a
+<ruby=x>漢字</ruby>", &settings(200.0, 500.0), &mut MonoFont);
+        assert_eq!(l.lines.len(), 2);
+        let top = l.annotations.iter().map(|a| a.glyph.top_left.y).fold(f32::NEG_INFINITY, f32::max);
+        assert!(top <= l.lines[0].descender + 1e-4, "ruby top {top} overlaps line 1 descender {}", l.lines[0].descender);
+        assert!(l.annotations.iter().all(|a| a.glyph.line_number == 1));
+    }
+
+    #[test]
+    fn bouten_marks_are_centered_per_glyph() {
+        let l = layout("<bouten>ab c</bouten>", &settings(200.0, 50.0), &mut MonoFont);
+        assert_eq!(l.characters.len(), 4);
+        assert_eq!(l.annotations.len(), 3);
+        assert!(l.annotations.iter().all(|a| !a.ruby));
+        assert_eq!(l.annotations.iter().map(|a| a.base_index).collect::<Vec<_>>(), vec![0, 1, 3]);
+        assert!(l.annotations.iter().all(|a| a.glyph.character == 0x30FB));
+        for a in &l.annotations {
+            let base = &l.characters[a.base_index as usize];
+            let base_cx = (base.bottom_left.x + base.top_right.x) * 0.5;
+            let (lo, hi) = x_span(a);
+            assert!(((lo + hi) * 0.5 - base_cx).abs() < 1e-4, "{} vs {base_cx}", (lo + hi) * 0.5);
+            assert!(a.glyph.bottom_left.y > base.top_left.y);
+        }
+    }
+
+    #[test]
+    fn bouten_custom_mark_and_empty_spans_are_safe() {
+        let l = layout("<bouten char=\"﹅\" scale=0.5 color=#ff0000>ab</bouten>", &settings(200.0, 50.0), &mut MonoFont);
+        assert_eq!(l.annotations.len(), 2);
+        assert!(l.annotations.iter().all(|a| a.glyph.character == 0xFE45));
+        assert!(l.annotations.iter().all(|a| a.glyph.color == [1.0, 0.0, 0.0, 1.0]));
+        let plain = layout("a<ruby>bc</ruby>d<ruby=x></ruby>e", &settings(200.0, 50.0), &mut MonoFont);
+        assert_eq!(plain.characters.len(), 5);
+        assert!(plain.annotations.is_empty());
+    }
+
+    #[test]
+    fn annotations_follow_visible_character_lockstep() {
+        let mut s = settings(200.0, 50.0);
+        s.max_visible_characters = 1;
+        let l = layout("a<ruby=x>bc</ruby>d<bouten>e</bouten>", &s, &mut MonoFont);
+        assert_eq!(l.characters.len(), 5);
+        assert_eq!(l.annotations.len(), 2);
+        assert!(l.annotations.iter().all(|a| !a.glyph.is_visible));
+        s.max_visible_characters = 2;
+        let l = layout("a<ruby=x>bc</ruby>d<bouten>e</bouten>", &s, &mut MonoFont);
+        assert!(l.annotations[0].ruby && l.annotations[0].glyph.is_visible);
+        assert!(!l.annotations[1].ruby && !l.annotations[1].glyph.is_visible);
+        s.max_visible_characters = 99;
+        let l = layout("a<ruby=x>bc</ruby>d<bouten>e</bouten>", &s, &mut MonoFont);
+        assert!(l.annotations.iter().all(|a| a.glyph.is_visible));
+        s.first_visible_character = 1;
+        s.max_visible_characters = 2;
+        let l = layout("a<ruby=x>bc</ruby>d<bouten>e</bouten>", &s, &mut MonoFont);
+        assert!(l.annotations[0].glyph.is_visible);
+        assert!(!l.annotations[1].glyph.is_visible);
     }
 }
